@@ -33,6 +33,7 @@ SYNC_DB = os.environ.get("TYCOON_SYNC_DB", "/workspace/tycoon/runtime/pwa_sync.d
 EDGE_TTS = os.environ.get("TYCOON_EDGE_TTS", "edge-tts")
 DAILY_CAP = int(os.environ.get("TYCOON_AI_DAILY_CAP", "1500"))
 AUDIO_TTL = 48 * 3600
+HOSTED = os.environ.get("TYCOON_HOSTED") == "1"
 
 VOICES = {  # lang -> (male, female)
     "ar": ("ar-EG-ShakirNeural", "ar-EG-SalmaNeural"), "en": ("en-US-GuyNeural", "en-US-JennyNeural"),
@@ -217,9 +218,6 @@ class Limiter:
 LIMIT = Limiter()
 
 
-HOSTED = os.environ.get("TYCOON_HOSTED") == "1"
-
-
 def known_lead(lead_id):
     if not lead_id or not re.fullmatch(r"[0-9a-f]{32}", str(lead_id)):
         return False
@@ -284,6 +282,24 @@ def speech_chunks(text, limit=220):
 
 
 def _edge_once(v, txt, timeout):
+    """One neural-voice synthesis. In-process edge_tts library (no per-chunk Python start-up: much lighter on small hosts); CLI fallback."""
+    try:
+        import asyncio
+        import edge_tts
+
+        async def go():
+            parts = []
+            comm = edge_tts.Communicate(txt, v)
+            async for ch in comm.stream():
+                if ch.get("type") == "audio":
+                    parts.append(ch["data"])
+            return b"".join(parts)
+        data = asyncio.run(asyncio.wait_for(go(), timeout))
+        return data if data and len(data) > 500 else None
+    except ImportError:
+        pass
+    except Exception:
+        return None
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as f:
         f.write(txt)
         tf = f.name
@@ -313,7 +329,7 @@ def _edge_chunk(txt, voices):
     ex = cf.ThreadPoolExecutor(max_workers=2)
     try:
         f0 = ex.submit(_edge_once, voices[0], txt, 12)
-        done, _ = cf.wait([f0], timeout=2.5)
+        done, _ = cf.wait([f0], timeout=(4.0 if HOSTED else 2.5))
         if f0 in done and f0.result():
             return f0.result(), voices[0]
         futs = {f0: voices[0]}
@@ -345,7 +361,7 @@ def synth(text, lang, gender):
     chunks = speech_chunks(clean_for_speech(text))
     if not chunks:
         return None, voice, None
-    with ThreadPoolExecutor(max_workers=min(6, len(chunks))) as ex:
+    with ThreadPoolExecutor(max_workers=min(3 if HOSTED else 6, len(chunks))) as ex:
         res = list(ex.map(lambda c: _edge_chunk(c, voices), chunks))
     if any(d is None for d, _ in res):
         if all(d is None for d, _ in res):
